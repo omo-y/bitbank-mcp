@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "xrp-bitbank": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "mcp-xrp-bitbank"]
+    }
+  }
+}

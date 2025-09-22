@@ -1,0 +1,10 @@
+services:
+  mcp-xrp-bitbank:
+    build: .
+    container_name: mcp-xrp-bitbank
+    environment:
+      - OUT_DIR=/out
+    volumes:
+      - ./out:/out
+    stdin_open: true
+    tty: true
