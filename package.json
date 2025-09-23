@@ -1,5 +1,5 @@
 {
-  "name": "mcp-xrp-bitbank",
+  "name": "mcp-xrp-coinbase",
   "version": "1.0.1",
   "type": "module",
   "dependencies": {

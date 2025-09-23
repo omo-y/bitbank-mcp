@@ -1,7 +1,7 @@
 services:
-  mcp-xrp-bitbank:
+  mcp-xrp-coinbase:
     build: .
-    container_name: mcp-xrp-bitbank
+    container_name: mcp-xrp-coinbase
     environment:
       - OUT_DIR=/out
     volumes:

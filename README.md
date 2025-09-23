@@ -1,3 +1,3 @@
 gpt-oss用mcp
 
-bitbankのxrpチャート情報を読み取り、チャートをSVGファイルで書き出す。
+CoinbaseのXRP/USDチャート情報を読み取り、チャートをSVGファイルで書き出す。

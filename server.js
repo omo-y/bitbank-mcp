@@ -10,82 +10,101 @@ import path from "node:path";
 /** =========================
  *  ユーティリティ
  * =========================*/
-const BB_CANDLE_MAP = {
-  "1m": "1min",
-  "5m": "5min",
-  "15m": "15min",
-  "1h": "1hour",
-  "4h": "4hour",
-  "1d": "1day",
-};
-
-// JST (UTC+9) で yyyymmdd を作成（bitbankのcandlestickは日付単位）
-function formatJstYmd(d) {
-  const tz = d.getTime() + 9 * 60 * 60 * 1000; // +9h
-  const j = new Date(tz);
-  const y = j.getUTCFullYear();
-  const m = String(j.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(j.getUTCDate()).padStart(2, "0");
-  return `${y}${m}${day}`;
-}
+// Coinbase APIはISO8601のUTCタイムスタンプでローソクを取得
 
 /** =========================
- *  bitbank: OHLCV取得
- *  /{pair}/candlestick/{candle}/{yyyymmdd}
+ *  Coinbase: OHLCV取得
+ *  /products/{product_id}/candles
  * =========================*/
-async function fetchBitbankCandlesDay({ pair = "xrp_jpy", candle = "1hour", yyyymmdd }) {
-  const url = `https://public.bitbank.cc/${pair}/candlestick/${candle}/${yyyymmdd}`;
-  const res = await fetch(url);
+const CB_GRANULARITY = {
+  "1m": 60,
+  "5m": 300,
+  "15m": 900,
+  "1h": 3600,
+  "4h": 14400,
+  "1d": 86400,
+};
 
-  // 404 は「その日付のデータが無い」→ 空配列で返す
-  if (res.status === 404) return [];
+async function fetchCoinbaseCandlesWindow({
+  productId = "XRP-USD",
+  granularity,
+  start,
+  end,
+}) {
+  const url = new URL(`https://api.exchange.coinbase.com/products/${productId}/candles`);
+  url.searchParams.set("granularity", String(granularity));
+  url.searchParams.set("start", start.toISOString());
+  url.searchParams.set("end", end.toISOString());
+
+  const res = await fetch(url, {
+    headers: {
+      Accept: "application/json",
+    },
+  });
 
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(`bitbank fetch failed: ${res.status} ${body.slice(0, 120)}`);
+    if (res.status === 429) {
+      // レート制限に達した場合は少し待って空配列で返す
+      await new Promise((r) => setTimeout(r, 500));
+      return [];
+    }
+    throw new Error(`coinbase fetch failed: ${res.status} ${body.slice(0, 120)}`);
   }
+
   const json = await res.json();
+  if (!Array.isArray(json)) return [];
 
-  // success フラグが 1 でない場合も「データなし」とみなす
-  if (json?.success !== 1) return [];
-
-  const ohlcv = json?.data?.candlestick?.[0]?.ohlcv ?? [];
-  // 形式: ["O","H","L","C","V","UnixTime(ms)"]
-  return ohlcv.map(([o, h, l, c, v, t]) => ({
-    t: Number(t),
-    o: Number(o),
-    h: Number(h),
-    l: Number(l),
-    c: Number(c),
-    v: Number(v),
+  return json.map(([time, low, high, open, close, volume]) => ({
+    t: Number(time) * 1000,
+    o: Number(open),
+    h: Number(high),
+    l: Number(low),
+    c: Number(close),
+    v: Number(volume),
   }));
 }
 
-// 直近limit本を過去日に遡って収集→重複排除→時系列整列
-async function fetchKlinesBitbankRecent({ pair = "xrp_jpy", interval = "1h", limit = 200 }) {
-  const candle = BB_CANDLE_MAP[interval] || "1hour";
+// 直近limit本を過去に遡って収集→重複排除→時系列整列
+async function fetchKlinesCoinbaseRecent({
+  productId = "XRP-USD",
+  interval = "1h",
+  limit = 200,
+}) {
+  const granularity = CB_GRANULARITY[interval] ?? CB_GRANULARITY["1h"];
+  const msPerCandle = granularity * 1000;
+  const maxPerRequest = 300; // Coinbase APIの最大取得数
+
   const out = [];
   const seen = new Set();
-  let d = new Date();
+  let end = new Date();
 
-  // 最大400日分さかのぼって収集（十分なバッファ）
-  for (let guard = 0; guard < 400 && out.length < limit; guard++) {
-    const ymd = formatJstYmd(d);
+  for (let guard = 0; guard < 60 && out.length < limit; guard++) {
+    const start = new Date(end.getTime() - msPerCandle * maxPerRequest);
     let rows = [];
     try {
-      rows = await fetchBitbankCandlesDay({ pair, candle, yyyymmdd: ymd });
+      rows = await fetchCoinbaseCandlesWindow({
+        productId,
+        granularity,
+        start,
+        end,
+      });
     } catch (e) {
-      // 一時的な障害等 → 100〜300ms で軽く再試行（最大2回）
+      // 一時的な障害等 → 軽く待って再試行
       for (let retry = 0; retry < 2; retry++) {
-        await new Promise((r) => setTimeout(r, 150 + retry * 100));
+        await new Promise((r) => setTimeout(r, 200 + retry * 200));
         try {
-          rows = await fetchBitbankCandlesDay({ pair, candle, yyyymmdd: ymd });
+          rows = await fetchCoinbaseCandlesWindow({
+            productId,
+            granularity,
+            start,
+            end,
+          });
           if (rows.length) break;
         } catch {
           // noop
         }
       }
-      // まだダメでも致命ではない（この日をスキップ）
     }
 
     for (const r of rows) {
@@ -94,8 +113,11 @@ async function fetchKlinesBitbankRecent({ pair = "xrp_jpy", interval = "1h", lim
         out.push(r);
       }
     }
-    d.setDate(d.getDate() - 1);
+
+    // 次ループではより過去を探索
+    end = new Date(start.getTime() - msPerCandle);
   }
+
   out.sort((a, b) => a.t - b.t);
   return out.slice(-limit);
 }
@@ -164,7 +186,7 @@ function generateAdvice({ closes, indicators }) {
   const disclaimer =
     "※本出力は教育目的の市場分析であり、特定銘柄の推奨や投資助言ではありません。暗号資産は価格変動が大きく、元本割れのリスクがあります。";
   return [
-    "対象: XRP/JPY (bitbank)",
+    "対象: XRP/USD (Coinbase)",
     `最新終値: ${latestClose}`,
     ...notes.map((n) => `・${n}`),
     ...(hints.length ? ["— 戦略ヒント —", ...hints.map((h) => `・${h}`)] : []),
@@ -392,9 +414,9 @@ function renderCandlesSVG(rows, opts = {}) {
 }
 
 /** =========================
- *  MCP Server（bitbank専用）
+ *  MCP Server（Coinbase専用）
  * =========================*/
-const server = new McpServer({ name: "xrp-bitbank-mcp", version: "1.3.1" });
+const server = new McpServer({ name: "xrp-coinbase-mcp", version: "1.4.0" });
 
 const intervalSchema = z.enum(["1m", "5m", "15m", "1h", "4h", "1d"]).default("1h");
 const limitSchema = z.number().int().min(1).max(5000).default(200);
@@ -403,7 +425,7 @@ server.tool(
   "xrp_fetch_ohlcv",
   { interval: intervalSchema, limit: limitSchema },
   async ({ interval, limit }) => {
-    const rows = await fetchKlinesBitbankRecent({ pair: "xrp_jpy", interval, limit });
+    const rows = await fetchKlinesCoinbaseRecent({ productId: "XRP-USD", interval, limit });
     return {
       content: [{ type: "text", text: JSON.stringify(rows) }],
       structuredContent: rows,
@@ -415,7 +437,7 @@ server.tool(
   "xrp_indicators",
   { interval: intervalSchema, limit: limitSchema },
   async ({ interval, limit }) => {
-    const rows = await fetchKlinesBitbankRecent({ pair: "xrp_jpy", interval, limit });
+    const rows = await fetchKlinesCoinbaseRecent({ productId: "XRP-USD", interval, limit });
     const closes = rows.map((r) => r.c);
     const ind = computeIndicators(closes);
     const result = { closes, ...ind };
@@ -430,7 +452,7 @@ server.tool(
   "xrp_advise",
   { interval: intervalSchema, limit: limitSchema },
   async ({ interval, limit }) => {
-    const rows = await fetchKlinesBitbankRecent({ pair: "xrp_jpy", interval, limit });
+    const rows = await fetchKlinesCoinbaseRecent({ productId: "XRP-USD", interval, limit });
     const closes = rows.map((r) => r.c);
     if (!closes.length) {
       return { content: [{ type: "text", text: "データが取得できませんでした（対象期間にローソクが存在しない可能性）。" }] };
@@ -459,7 +481,7 @@ server.tool(
     showBB: z.boolean().default(true),
   },
   async ({ interval, limit, width, height, theme, showSMA20, showSMA50, showBB }) => {
-    const rows = await fetchKlinesBitbankRecent({ pair: "xrp_jpy", interval, limit });
+    const rows = await fetchKlinesCoinbaseRecent({ productId: "XRP-USD", interval, limit });
 
     if (!rows.length) {
       return {
